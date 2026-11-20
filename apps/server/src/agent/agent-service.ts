@@ -19,10 +19,6 @@ import {
   formatSkillsForPrompt,
   loadSkillsFromDir,
 } from "@earendil-works/pi-coding-agent";
-import {
-  createRaindropPiAgent,
-  type RaindropPiAgentOptions,
-} from "@raindrop-ai/pi-agent";
 import type {
   AgentRunId,
   ConversationId,
@@ -624,18 +620,6 @@ export class AgentService extends Context.Service<
       const selectedProvider = model.provider;
       const selectedModelId = model.id;
 
-      const raindropOptions: RaindropPiAgentOptions = {
-        writeKey: process.env.RAINDROP_WRITE_KEY ?? "local",
-        eventName: "ronto_conversation_turn",
-      };
-      if (process.env.RAINDROP_PROJECT_ID) {
-        raindropOptions.projectId = process.env.RAINDROP_PROJECT_ID;
-      }
-      const raindrop = createRaindropPiAgent(raindropOptions);
-      yield* Effect.addFinalizer(() =>
-        Effect.promise(() => raindrop.shutdown()).pipe(Effect.orDie),
-      );
-
       const compactIfNeeded = Effect.fn("AgentService.compactIfNeeded")(
         function* (
           conversationId: ConversationId,
@@ -893,21 +877,6 @@ export class AgentService extends Context.Service<
         const toolArguments = new Map<string, string>();
         let fallbackUsed = false;
         const attemptFailures: Array<string> = [];
-        const unsubscribe = raindrop.subscribe(agent, {
-          userId: memberId,
-          convoId: conversationId,
-          eventName: "ronto_conversation_turn",
-          eventId: () => runId,
-          properties: {
-            familyId: channel.familyId,
-            memberId,
-            conversationId,
-            runId,
-            source: options.source,
-            responseMode: options.responseMode,
-          },
-        });
-
         const unsubscribeEvents = agent.subscribe((event) => {
           if (
             event.type === "message_update" &&
@@ -1084,7 +1053,6 @@ export class AgentService extends Context.Service<
                 notify(() => observer?.onStatus?.("Retrying with DeepSeek"));
                 await agent.continue();
               }
-              await raindrop.flush();
             } catch (cause) {
               failure = new AgentInvocationError({
                 message: [
@@ -1098,7 +1066,6 @@ export class AgentService extends Context.Service<
               });
             } finally {
               await Effect.runPromise(browser.close(runId));
-              unsubscribe();
               unsubscribeEvents();
             }
             resume(failure === undefined ? Effect.void : Effect.fail(failure));
