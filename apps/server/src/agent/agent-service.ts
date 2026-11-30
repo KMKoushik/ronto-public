@@ -82,16 +82,16 @@ const openCodeGoProviderId = "opencode-go";
 const modelProvider = "openai";
 const modelId = "gpt-5.6-luna";
 const fallbackModelProvider = openCodeGoProviderId;
-const fallbackModelId = "deepseek-flash";
+const fallbackModelId = "deepseek-v4.1-flash";
 const modelHeaders = {
   "HTTP-Referer": "https://ronto.dev",
   "User-Agent": "Ronto/1.0",
   "X-Title": "Ronto",
 };
-// Pi's generated catalog predates DeepSeek V4.1 Flash; mirror its models.dev
-// entry until pi-ai ships the model.
+// OpenCode Go renamed deepseek-flash to deepseek-v4.1-flash in Nov 2026. Pi's generated
+// catalog lacks it; mirror its models.dev entry until pi-ai ships the model.
 const deepseekFlashModel = {
-  id: "deepseek-flash",
+  id: "deepseek-v4.1-flash",
   name: "DeepSeek V4.1 Flash",
   api: "openai-completions",
   provider: openCodeGoProviderId,
