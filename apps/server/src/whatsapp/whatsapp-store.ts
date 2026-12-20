@@ -348,6 +348,10 @@ export class WhatsappStore extends Context.Service<
       externalChannelId: string,
       providerMessageId: string,
     ) => Effect.Effect<string | null, StoreError>;
+    /** Text of a sent plain-text delivery, so WhatsApp retry requests can be answered. */
+    readonly findSentText: (
+      providerMessageId: string,
+    ) => Effect.Effect<string | null, StoreError>;
     readonly listBindings: (
       requesterId: Id,
       conversationId: Id,
@@ -1358,6 +1362,16 @@ export class WhatsappStore extends Context.Service<
               AND approval_id IS NOT NULL
             LIMIT 1
           `.pipe(Effect.map((rows) => rows[0]?.approvalId ?? null)),
+        findSentText: (providerMessageId) =>
+          sql<{ text: string }>`
+            SELECT text
+            FROM ronto_whatsapp_outbox
+            WHERE provider_message_id = ${providerMessageId}
+              AND status = 'sent'
+              AND delivery_kind = 'text'
+              AND approval_id IS NULL
+            LIMIT 1
+          `.pipe(Effect.map((rows) => rows[0]?.text ?? null)),
         enqueue: (input) =>
           sql.withTransaction(Effect.gen(function* () {
             const at = input.at ?? (yield* DateTime.now);

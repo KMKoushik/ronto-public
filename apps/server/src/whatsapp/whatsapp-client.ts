@@ -16,6 +16,7 @@ import { Context, Effect, Layer, Schema } from "effect";
 import { createHash, timingSafeEqual } from "node:crypto";
 
 import { WhatsappAuth } from "./whatsapp-auth-state.ts";
+import { WhatsappStore } from "./whatsapp-store.ts";
 import {
   normalizeWhatsappMessage,
   type NormalizedWhatsappMessage,
@@ -80,6 +81,7 @@ interface BaileysWarningAttributes {
   readonly trace?: string;
   readonly err?: unknown;
   readonly error?: unknown;
+  readonly retryCount?: unknown;
 }
 
 const mediaUploadFailure = (
@@ -127,13 +129,44 @@ const transportErrorEvents = new Set([
   "failed to ack message after error",
 ]);
 
+// Baileys decryption-retry and session-repair events. Only these fixed labels and a
+// numeric retry count are logged; never jids, keys, nodes, or message content.
+const retryEvents = new Set([
+  "sent retry receipt",
+  "recv retry request",
+  "recv retry for not fromMe message",
+  "found message in retry cache",
+  "found message via getMessage",
+  "recv retry request, but message not available",
+  "injected session from retry receipt key bundle",
+  "failed to inject session from retry receipt",
+  "reg id mismatch on retry without bundle, deleting session",
+  "base key collision on retry, forcing fresh session",
+  "recreating session for outgoing retry",
+  "recreating session for retry",
+  "failed to check session recreation for outgoing retry",
+  "reached retry limit, clearing",
+  "reached retry limit with new retry manager, clearing",
+]);
+
+const logRetryEvent = (attributes: BaileysWarningAttributes, message?: string) => {
+  if (message === undefined || !retryEvents.has(message)) return;
+  Effect.runSync(Effect.logInfo("WhatsApp retry event", {
+    event: message,
+    retryCount: Schema.is(Schema.Number)(attributes.retryCount) ? attributes.retryCount : null,
+  }));
+};
+
 const whatsappLogger = {
-  level: "warn",
+  level: "debug",
   child: () => whatsappLogger,
   trace: () => {},
-  debug: () => {},
-  info: () => {},
+  debug: (attributes: BaileysWarningAttributes = {}, message?: string) =>
+    logRetryEvent(attributes, message),
+  info: (attributes: BaileysWarningAttributes = {}, message?: string) =>
+    logRetryEvent(attributes, message),
   warn: (attributes: BaileysWarningAttributes = {}, message?: string) => {
+    logRetryEvent(attributes, message);
     if (message?.startsWith("Error in uploading to ") !== true) return;
     Effect.runSync(Effect.logWarning("WhatsApp media upload failed", {
       host: message,
@@ -323,6 +356,7 @@ export class WhatsappClient extends Context.Service<
       }
 
       const auth = yield* WhatsappAuth;
+      const store = yield* WhatsappStore;
       if (!auth.state.creds.registered && auth.state.creds.me !== undefined) {
         yield* Effect.promise(() => auth.reset());
       }
@@ -345,6 +379,44 @@ export class WhatsappClient extends Context.Service<
       let stopped = false;
       let qrReady = false;
       let registrationObserved = auth.state.creds.registered;
+
+      // A recipient device that cannot decrypt a message asks for it again, possibly
+      // long after Baileys' five-minute cache has expired (a phone that was asleep, or
+      // a broken session that needs several retries). Keep exact sent content for a
+      // few days, and fall back to the durable outbox text after a restart.
+      const sentMessageTtlMillis = 3 * 24 * 60 * 60_000;
+      const sentMessageLimit = 1_000;
+      const sentMessages = new Map<string, { readonly message: proto.IMessage; readonly at: number }>();
+      const rememberSent = (messageId: string, message: proto.IMessage | null | undefined) => {
+        if (message === null || message === undefined) return;
+        sentMessages.delete(messageId);
+        sentMessages.set(messageId, { message, at: Date.now() });
+        while (sentMessages.size > sentMessageLimit) {
+          const oldest = sentMessages.keys().next().value;
+          if (oldest === undefined) break;
+          sentMessages.delete(oldest);
+        }
+      };
+      const getMessage = async (
+        key: { readonly id?: string | null },
+      ): Promise<proto.IMessage | undefined> => {
+        const messageId = key.id;
+        if (messageId === null || messageId === undefined) return undefined;
+        const remembered = sentMessages.get(messageId);
+        if (remembered !== undefined && Date.now() - remembered.at < sentMessageTtlMillis) {
+          Effect.runSync(Effect.logInfo("WhatsApp retry resend source", { source: "memory" }));
+          return remembered.message;
+        }
+        const text = await Effect.runPromise(
+          store.findSentText(messageId).pipe(
+            Effect.catch(() => Effect.succeed(null)),
+          ),
+        );
+        Effect.runSync(Effect.logInfo("WhatsApp retry resend source", {
+          source: text === null ? "unavailable" : "outbox",
+        }));
+        return text === null ? undefined : { conversation: text };
+      };
 
       const publish = async (message: WAMessage) => {
         const normalized = normalizeWhatsappMessage(message, {
@@ -402,7 +474,7 @@ export class WhatsappClient extends Context.Service<
           defaultQueryTimeoutMs: 60_000,
           keepAliveIntervalMs: 30_000,
           maxMsgRetryCount: 5,
-          getMessage: async () => undefined,
+          getMessage,
         });
         socket = activeSocket;
         removeListeners = activeSocket.ev.process(async (events) => {
@@ -526,6 +598,7 @@ export class WhatsappClient extends Context.Service<
                 retryable: true,
               });
             }
+            rememberSent(messageId, sent?.message);
             return messageId;
           },
           catch: (cause) =>
@@ -594,6 +667,7 @@ export class WhatsappClient extends Context.Service<
               messageId,
               additionalNodes: [...whatsappApprovalNodes(externalChannelId)],
             });
+            rememberSent(messageId, generatedContent);
             return messageId;
           },
           catch: (cause) =>
